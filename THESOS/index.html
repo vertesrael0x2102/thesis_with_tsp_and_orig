@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Meter Pole Rank Comparison</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+    
+    <style>
+        /* Define the map container size */
+        #map { height: 100vh; width: 100%; }
+        /* Make sure the body and html take up the full screen */
+        body, html { margin: 0; padding: 0; }
+        
+        /* Custom styling for the rank labels */
+        .optimized-rank-label, .original-rank-label {
+            background-color: white;
+            border: 1px solid black;
+            font-weight: bold;
+            color: black;
+            padding: 2px 4px;
+            border-radius: 3px;
+            box-shadow: 1px 1px 2px rgba(0,0,0,0.5);
+            font-size: 10px;
+            pointer-events: none; /* Allows clicks to pass through to the marker */
+        }
+
+        /* Custom Control for switching the rank view */
+        .rank-control {
+            background: white;
+            padding: 10px;
+            box-shadow: 0 1px 5px rgba(0,0,0,0.4);
+            border-radius: 5px;
+        }
+        .rank-control label {
+            display: block;
+            margin-top: 5px;
+            font-weight: bold;
+        }
+        .rank-control input[type="radio"] {
+            margin-right: 5px;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="map"></div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+    <script>
+        // --- 1. CONFIGURATION ---
+        
+        const POLE_COLOR_MAP = {
+            '1': '#e6194b', '2': '#f58231', '3': '#452829', '4': '#3cb44b',
+            '5': '#4363d8', '6': '#911eb4', '7': '#00A8CC', '8': '#f032e6',
+            '9': '#628141', '10': '#364F6B', '11': '#FFD700', 
+            'default': '#000000' 
+        };
+        
+        const CENTER_LAT = 8.2335;
+        const CENTER_LON = 124.239;
+        const INITIAL_ZOOM = 16;
+        
+        // --- 2. MAP INITIALIZATION & BASE LAYERS ---
+        
+        const map = L.map('map').setView([CENTER_LAT, CENTER_LON], INITIAL_ZOOM);
+
+        // Define Base Layers
+        const osmLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '© OpenStreetMap contributors | Data Processed by User',
+            maxZoom: 19
+        }).addTo(map);
+
+        const esriImageryLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+            attribution: 'Tiles © Esri & Contributors | Source: Esri, Maxar',
+            maxZoom: 19
+        });
+        
+        const baseLayers = {
+            "OpenStreetMap (Default)": osmLayer,
+            "Esri World Imagery": esriImageryLayer
+        };
+        
+        const overlayLayers = {};
+        let polesGeoJsonLayer = null; // Store the main pole layer globally
+        
+        // --- 3. CUSTOM RANK CONTROL LOGIC ---
+
+        // Function to update the tooltip for all poles
+        function updatePoleLabels(rankType) {
+            if (!polesGeoJsonLayer) return;
+
+            // Iterate over all features in the GeoJSON layer
+            polesGeoJsonLayer.eachLayer(function(layer) {
+                const feature = layer.feature;
+                const rankValue = feature.properties[rankType]; // 'ORIGINAL_RANK' or 'OPTIMIZED_RANK'
+                
+                // Clear any existing tooltip/label
+                if (layer.getTooltip()) {
+                    layer.unbindTooltip();
+                }
+
+                if (rankValue) {
+                    // Rebind the tooltip with the new value
+                    layer.bindTooltip(rankValue, { 
+                        permanent: true, 
+                        direction: 'right', 
+                        offset: [10, 0],
+                        // Use a class based on which rank is being displayed
+                        className: rankType === 'OPTIMIZED_RANK' ? 'optimized-rank-label' : 'original-rank-label',
+                        opacity: 0.9
+                    }).openTooltip();
+                }
+            });
+        }
+
+        // Custom Leaflet Control for the Rank Switch (Appears on the map)
+        const RankSwitchControl = L.Control.extend({
+            onAdd: function(map) {
+                const container = L.DomUtil.create('div', 'leaflet-bar rank-control');
+                container.innerHTML = `
+                    <label>View Sequence:</label>
+                    <label><input type="radio" name="rank_type" value="OPTIMIZED_RANK" checked> Optimized (TSP)</label>
+                    <label><input type="radio" name="rank_type" value="ORIGINAL_RANK"> Original (Pole ID)</label>
+                `;
+                
+                L.DomEvent.disableClickPropagation(container);
+                
+                // Add event listeners
+                container.querySelectorAll('input[name="rank_type"]').forEach(input => {
+                    input.addEventListener('change', function() {
+                        updatePoleLabels(this.value);
+                    });
+                });
+                
+                return container;
+            }
+        });
+        
+        // --- 4. GENERIC GEOJSON LOADING FUNCTION ---
+        
+        async function loadGeoJsonLayer(url, name, styleOptions, pointToLayerFunc, onEachFeatureFunc) {
+            try {
+                const response = await fetch(url); 
+                if (!response.ok) {
+                    throw new Error(`File not found or network error. Status: ${response.status}`);
+                }
+                const data = await response.json();
+                
+                const geoJsonLayer = L.geoJson(data, {
+                    style: styleOptions,
+                    pointToLayer: pointToLayerFunc,
+                    onEachFeature: onEachFeatureFunc
+                }).addTo(map);
+
+                overlayLayers[name] = geoJsonLayer;
+                return geoJsonLayer;
+
+            } catch (error) {
+                console.error(`--- CRITICAL GEOJSON LOAD ERROR for ${name} ---`);
+                console.error(`Check file path: ${url}. Error:`, error);
+                return null;
+            }
+        }
+        
+        // --- 5. LAYER DEFINITIONS (EXCLUDING LINE LAYERS) ---
+
+        const layersToLoad = [
+            // 1. Road Network Edges (Base Lines) 
+            {
+                url: 'OUTPUT_GEOJSON/road_network_edges.geojson', 
+                name: 'Road Network (Edges)', 
+                style: { color: '#888888', weight: 10, opacity: 0.5 },
+                pointToLayer: null,
+                onEachFeature: null
+            },
+            // 2. Road Network Nodes (Intersections)
+            {
+                url: 'OUTPUT_GEOJSON/road_network_nodes.geojson', 
+                name: 'Road Nodes (Intersections)',
+                style: null,
+                pointToLayer: (feature, latlng) => {
+                    return L.circleMarker(latlng, { radius: 3, fillColor: "#000000", color: "#000000", weight: 1, opacity: 1, fillOpacity: 0.8 });
+                },
+                onEachFeature: null
+            },
+            // 3. (Optional) Manual Connectors 
+            {
+                url: 'manual_edges_CORRECTED.geojson', 
+                name: 'Manual Connectors', 
+                style: { color: '#888888', weight: 10, opacity: 0.5},
+                pointToLayer: null,
+                onEachFeature: null
+            },
+            // 4. Snapped Meter Poles (Points) - Uses the file with both ranks
+            {
+                url: 'OUTPUT_GEOJSON/meter_poles_final_with_ranks.geojson', 
+                name: 'Meter Poles',
+                style: null,
+                pointToLayer: (feature, latlng) => {
+                    const block = String(feature.properties.BLOCK);
+                    const color = POLE_COLOR_MAP[block] || POLE_COLOR_MAP.default;
+                    // Create the circle marker for the pole point
+                    return L.circleMarker(latlng, {
+                        radius: 5,
+                        fillColor: color, 
+                        color: color,
+                        weight: 1.5,
+                        opacity: 1,
+                        fillOpacity: 0.9
+                    });
+                },
+                onEachFeature: (feature, layer) => {
+                    // Pop-up for pole details
+                    if (feature.properties.POLE_ID) {
+                        layer.bindPopup(`<b>Pole ID:</b> ${feature.properties.POLE_ID}<br><b>Block:</b> ${feature.properties.BLOCK}`);
+                    }
+                    
+                    // Set initial visible label to OPTIMIZED_RANK
+                    const initialRank = feature.properties.OPTIMIZED_RANK;
+                    if (initialRank) {
+                        layer.bindTooltip(initialRank, { 
+                            permanent: true, 
+                            direction: 'right', 
+                            offset: [10, 0],
+                            className: 'optimized-rank-label', // Initial CSS class
+                            opacity: 0.9
+                        }).openTooltip();
+                    }
+                }
+            }
+            // Layers 5 and 6 (Line Geometries) have been removed as requested.
+        ];
+        
+        // --- 6. ASYNCHRONOUS LOADING AND CONTROLS ---
+
+        // Load all layers, one by one
+        Promise.all(layersToLoad.map(layer => 
+            loadGeoJsonLayer(layer.url, layer.name, layer.style, layer.pointToLayer, layer.onEachFeature)
+        ))
+        .then(() => {
+            // After all layers are loaded, identify the main pole layer
+            polesGeoJsonLayer = overlayLayers['Meter Poles'];
+            
+            // Add Controls
+            L.control.layers(baseLayers, overlayLayers, { collapsed: false }).addTo(map);
+            map.addControl(new RankSwitchControl({ position: 'topleft' })); // Add the rank switch control
+            
+            // Zoom to fit the loaded GeoJSON layers
+            if (polesGeoJsonLayer) {
+                map.fitBounds(polesGeoJsonLayer.getBounds());
+            }
+        });
+
+    </script>
+</body>
+</html>
